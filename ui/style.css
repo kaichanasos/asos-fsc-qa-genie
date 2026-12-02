@@ -189,6 +189,7 @@ button.icon.bin:hover:not(:disabled) { color: var(--failed); }
 .steps li.verdict { font-weight: 600; }
 .steps li.verdict.passed { color: var(--passed); }
 .steps li.verdict.failed { color: var(--failed); }
+.steps li.verdict .reason { margin: 4px 0 0; font-weight: normal; color: var(--text); }
 .steps li.message { color: var(--muted); font-style: italic; }
 .steps li.message p { margin: 0; white-space: pre-wrap; }
 .thumb { flex: none; width: 150px; height: 94px; object-fit: cover; object-position: top; border: 1px solid var(--border); border-radius: 4px; cursor: zoom-in; }

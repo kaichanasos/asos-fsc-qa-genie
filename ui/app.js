@@ -493,6 +493,7 @@ function itemView(run, item) {
   if (item.type === 'message') return h('li', { class: 'message' }, h('span', { class: 'num' }, '💬'), h('p', {}, item.text));
   const { step } = item;
   const kind = step.error ? 'error' : step.tool === 'finish' ? `verdict ${run.status}` : '';
+  const reason = step.tool === 'finish' && step.args?.status !== 'passed' && step.args?.summary;
   return h(
     'li',
     { class: `step ${kind}` },
@@ -502,6 +503,7 @@ function itemView(run, item) {
       { class: 'body' },
       h('div', {}, step.message),
       step.error && h('pre', { class: 'error-text' }, step.error),
+      reason && h('p', { class: 'reason' }, reason),
     ),
     step.screenshot &&
       run.id &&

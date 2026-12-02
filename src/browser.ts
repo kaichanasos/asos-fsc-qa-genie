@@ -4,7 +4,12 @@ import type { Config } from './config.ts';
 const ACTION_TIMEOUT_MS = 10_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const NETWORK_IDLE_TIMEOUT_MS = 3_000;
+/** How long closing waits for each tab to leave its page. */
+const LEAVE_TIMEOUT_MS = 5_000;
 const MAX_SNAPSHOT_CHARS = 60_000;
+/** Image URLs that shops use for "no picture" stand-ins, e.g. .../products/missing/missing-1-none.svg. */
+const PLACEHOLDER_IMAGE = String.raw`(^|[/_-])(missing|placeholder|no-?image|image-?not-?found)([/_.?-]|$)`;
+const MAX_TAGGED_IMAGES = 100;
 /** Part of a box scrolled per "screen", so rows at the edge stay in view and none are skipped. */
 const SCROLL_STEP = 0.8;
 /** Fields whose contents the model never sees, even when a person typed them in by hand: passwords, emails and usernames. */
@@ -126,9 +131,38 @@ export class BrowserSession {
     typed.push(...(await this.hiddenFieldValues()));
     for (const value of typed) if (EMAIL.test(value)) this.emails.add(value);
     tree = hideFieldValues(tree, refs, typed);
+    tree = await this.markPictures(tree);
     if (tree.length > MAX_SNAPSHOT_CHARS) tree = tree.slice(0, MAX_SNAPSHOT_CHARS) + '\n... [snapshot truncated]';
     const title = await this.page.title().catch(() => '');
     return hideEmails(`URL: ${this.page.url()}\nTitle: ${title}\nOpen tabs: ${this.pages.length}\n\`\`\`yaml\n${tree}\n\`\`\``, this.emails);
+  }
+
+  /**
+   * The aria snapshot cannot tell a real picture from a broken one or a placeholder, and leaves out images without
+   * alt text. Tags each link whose main picture loaded (only the first sizeable image counts: shops show a fallback
+   * or hover image when the main one is broken), and says for each sizeable img whether its picture is real.
+   */
+  private async markPictures(tree: string): Promise<string> {
+    const urls = await this.page.locator('a[href]').evaluateAll((links, placeholder) =>
+      (links as HTMLAnchorElement[]).flatMap((link) => {
+        const main = Array.from(link.querySelectorAll('img')).find((img) => img.getBoundingClientRect().width >= 50);
+        const real = main && main.complete && main.naturalWidth > 0 && !new RegExp(placeholder, 'i').test(main.currentSrc || main.src);
+        return real ? [link.href, link.getAttribute('href') ?? ''] : [];
+      }),
+    PLACEHOLDER_IMAGE).catch(() => [] as string[]);
+    const pictured = new Set(urls);
+    tree = tree.replace(/^(\s*- \/url: )(.+)$/gm, (line, _prefix: string, url: string) => (pictured.has(url) ? `${line} [has picture]` : line));
+
+    const refs = [...tree.matchAll(/^\s*- img\b.*?\[ref=(\w+)\]/gm)].map((match) => match[1]).slice(0, MAX_TAGGED_IMAGES);
+    const states = await Promise.all(refs.map((ref) =>
+      this.page.getByRef(ref).evaluate((img, placeholder) => {
+        if (!(img instanceof HTMLImageElement) || img.getBoundingClientRect().width < 50) return '';
+        if (new RegExp(placeholder, 'i').test(img.currentSrc || img.src)) return 'placeholder picture';
+        return img.complete && img.naturalWidth > 0 ? 'picture loaded' : 'picture not loaded';
+      }, PLACEHOLDER_IMAGE, { timeout: 1000 }).catch(() => ''),
+    ));
+    const state = new Map(refs.map((ref, i) => [ref, states[i]]));
+    return tree.replace(/(- img\b.*?\[ref=(\w+)\])/g, (text, _img: string, ref: string) => (state.get(ref) ? `${text} [${state.get(ref)}]` : text));
   }
 
   /** Things that happened on their own since the last call (dialogs, tabs opening/closing). */
@@ -141,8 +175,18 @@ export class BrowserSession {
   /** Stops the browser. Without a path, the trace is discarded. */
   async close(tracePath?: string): Promise<void> {
     if (this.tracing && !this.closed) await this.context.tracing.stop({ path: tracePath }).catch(() => {});
+    await this.leavePages();
     await this.context.close().catch(() => {});
     await this.browser.close().catch(() => {});
+  }
+
+  /**
+   * Navigates every tab away before closing. Closing the context kills pages without running their unload handlers,
+   * and apps that lock a record while its edit screen is open release the lock from those handlers.
+   */
+  private async leavePages(): Promise<void> {
+    if (this.closed) return;
+    await Promise.all(this.pages.map((page) => page.goto('about:blank', { timeout: LEAVE_TIMEOUT_MS }).catch(() => {})));
   }
 
   /** What is typed into hidden fields, in every frame of the active tab. */
