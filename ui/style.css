@@ -110,6 +110,8 @@ body.collapsed #sidebar header { flex-direction: column; padding: 8px 0; border-
 .list.deleting li { cursor: default; }
 .bar-actions { display: inline-flex; align-items: center; gap: 4px; }
 button.icon.bin:hover:not(:disabled) { color: var(--failed); }
+button.icon.stop, button.icon.stop:hover:not(:disabled) { color: var(--failed); }
+button.icon.stop svg, #pause svg { fill: currentColor; }
 /* The selected task's name in the Tasks list, editable while editing the task. */
 .list input.task-name { flex: 1; min-width: 0; margin: -2px 0; padding: 1px 6px; font: inherit; font-weight: 600; color: var(--text); background: var(--bg); border: 1px solid var(--accent); border-radius: 4px; outline: none; }
 
@@ -178,6 +180,10 @@ button.icon.bin:hover:not(:disabled) { color: var(--failed); }
 .badge.failed { background: var(--failed); }
 .badge.error { background: var(--error); }
 .badge.running { background: var(--running); }
+.badge.paused { background: var(--muted); }
+/* The Pause button's icon, at the size of the spinner it replaces. */
+.paused-icon { width: 11px; height: 11px; flex: none; display: inline-flex; color: var(--running); }
+.paused-icon svg { width: 100%; height: 100%; fill: currentColor; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
 @media (prefers-color-scheme: dark) { .badge { color: #111; } }
 
 .steps { list-style: none; margin: 0; padding: 8px 16px 24px; }

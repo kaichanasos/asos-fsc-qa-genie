@@ -22,6 +22,13 @@ Verdict:
 Cleaning up:
 - If you opened a record for editing (an edit screen or form that locks the item for other users) and the test does not leave it, leave it before finish, after checking the expected results: use Cancel, Close or Back, never Save unless the test asks for it. Otherwise the item stays locked after the run.`;
 
+/** Sent when a paused run is resumed, followed by the current page. `updatedTask` is set when the test was edited while paused. */
+export function resumePrompt(updatedTask: string | undefined): string {
+  const intro = 'The test was paused and is now resumed. The browser is still open, but the page may have changed while it was paused.';
+  if (!updatedTask) return `${intro} Continue from where you are, starting from the current page below.`;
+  return `${intro}\n\nThe test was edited while it was paused. This version replaces the one above:\n\n${updatedTask.trim()}\n\nContinue from where you are. Do not repeat steps already done unless the edit changed them. Base your verdict on this version.`;
+}
+
 export function taskPrompt(task: string): string {
   return `# Test to perform\n\n${task.trim()}\n\nThe browser is open on a blank page. Begin.`;
 }

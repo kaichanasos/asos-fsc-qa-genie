@@ -5,7 +5,7 @@
  * It has no login and listens on localhost only: whoever can reach it can edit tasks and run them with the secrets in .env.
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -13,9 +13,10 @@ import { z } from 'zod';
 import { runTask, type RunEvent } from './agent.ts';
 import { DEFAULT_TOKEN_SCOPE, loadConfig, loadDotEnv, runsDir as configuredRunsDir, saveDotEnv } from './config.ts';
 import { createLlmClient } from './llm.ts';
+import { PauseControl } from './pause.ts';
 import type { RunResult, RunStatus } from './report.ts';
-import { placeholderNames } from './secrets.ts';
-import { deleteVar, loadTaskOrder, loadVars, saveTaskOrder, saveVar, saveVarOrder, VAR_NAME, VARS_FILE, varNames } from './vars.ts';
+import { placeholderNames, Secrets } from './secrets.ts';
+import { applyVars, deleteVar, loadTaskOrder, loadVars, saveTaskOrder, saveVar, saveVarOrder, VAR_NAME, VARS_FILE, varNames } from './vars.ts';
 
 const HOST = '127.0.0.1';
 const FIRST_PORT = 4300;
@@ -53,6 +54,7 @@ const SaveSettingsBody = z.object({
 });
 const StartRunBody = z.object({ task: z.string() });
 const StopRunBody = z.object({ task: z.string() });
+const PauseRunBody = z.object({ task: z.string() });
 const DEFAULT_MAX_PARALLEL_RUNS = 3; // each run uses about 50-130k tokens a minute; see MAX_PARALLEL_RUNS
 
 type RunUpdate =
@@ -71,6 +73,7 @@ interface LiveRun {
   task: string;
   events: UiEvent[];
   controller: AbortController;
+  pause: PauseControl;
   running: boolean;
   done: Promise<void>;
 }
@@ -159,6 +162,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     liveRuns.get(taskName((await readBody(req, StopRunBody)).task))?.controller.abort(new Error('Stopped from the UI'));
     return sendEmpty(res);
   }
+  if ((pathname === '/api/runs/pause' || pathname === '/api/runs/resume') && method === 'POST') {
+    const run = liveRuns.get(taskName((await readBody(req, PauseRunBody)).task));
+    if (!run?.running) throw new HttpError(409, 'That task is not running');
+    if (pathname === '/api/runs/pause') run.pause.request();
+    else resumeRun(run);
+    return sendEmpty(res);
+  }
   if ((method === 'GET' || method === 'DELETE') && (match = pathname.match(/^\/api\/runs\/([^/]+)$/))) {
     const id = runId(decode(match[1]));
     if (method === 'GET') return sendJson(res, await readResult(id));
@@ -230,7 +240,7 @@ function startRun(task: string): void {
   const running = runningRuns().length;
   const limit = Number(process.env.MAX_PARALLEL_RUNS) || DEFAULT_MAX_PARALLEL_RUNS;
   if (running >= limit) throw new HttpError(409, `${running} tasks are already running, the most allowed at once. Wait for one to finish, or raise MAX_PARALLEL_RUNS in .env.`);
-  const run: LiveRun = { task, events: [], controller: new AbortController(), running: true, done: Promise.resolve() };
+  const run: LiveRun = { task, events: [], controller: new AbortController(), pause: new PauseControl(), running: true, done: Promise.resolve() };
   liveRuns.delete(task); // re-added at the end, so a reloaded page replays runs in the order they started
   liveRuns.set(task, run);
   publish(run, { type: 'queued', startedAt: new Date().toISOString() });
@@ -243,10 +253,16 @@ async function execute(run: LiveRun): Promise<void> {
   try {
     loadDotEnv(); // so edits to .env apply without restarting the server
     const config = loadConfig();
-    const result = await runTask(config, `${TASKS_DIR}/${run.task}`, run.controller.signal, (event) => {
-      if (event.type === 'started') publish(run, { type: 'started', id: path.basename(event.runDir), dir: event.runDir });
-      else publish(run, event);
-    });
+    const result = await runTask(
+      config,
+      `${TASKS_DIR}/${run.task}`,
+      run.controller.signal,
+      (event) => {
+        if (event.type === 'started') publish(run, { type: 'started', id: path.basename(event.runDir), dir: event.runDir });
+        else publish(run, event);
+      },
+      run.pause,
+    );
     verdict = result;
   } catch (err) {
     verdict = { status: 'error', summary: err instanceof Error ? err.message : String(err) };
@@ -257,6 +273,23 @@ async function execute(run: LiveRun): Promise<void> {
 
 function runningRuns(): LiveRun[] {
   return [...liveRuns.values()].filter((run) => run.running);
+}
+
+/**
+ * Resumes a paused run with the task, variables and secrets as they are now. They are checked first, so a mistake
+ * made while paused (a missing variable or secret) is a message and the run stays paused, rather than an error that ends it.
+ */
+function resumeRun(run: LiveRun): void {
+  if (!run.pause.paused) return run.pause.resume(); // not paused yet: cancels the pause
+  loadDotEnv(); // secrets may have been set in Settings while paused
+  const vars = loadVars();
+  try {
+    // Synchronous, so the check and the resume see the same files.
+    new Secrets(applyVars(readFileSync(taskFile(run.task), 'utf8'), vars));
+  } catch (err) {
+    throw new HttpError(409, `Cannot resume yet: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  run.pause.resume({ vars });
 }
 
 function publish(run: LiveRun, update: RunUpdate): void {

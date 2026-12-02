@@ -10,8 +10,9 @@ import { RunArtifacts } from './artifacts.ts';
 import { BrowserSession } from './browser.ts';
 import type { Config } from './config.ts';
 import { createLlmClient } from './llm.ts';
-import { NUDGE_PROMPT, SYSTEM_PROMPT, taskPrompt } from './prompts.ts';
-import { renderReport, type RunResult, type StepRecord } from './report.ts';
+import { PauseControl, RunTimeout } from './pause.ts';
+import { NUDGE_PROMPT, resumePrompt, SYSTEM_PROMPT, taskPrompt } from './prompts.ts';
+import { renderReport, type PauseRecord, type RunResult, type StepRecord } from './report.ts';
 import { Secrets } from './secrets.ts';
 import { findTool, toolSpecs, type ToolContext, type ToolOutcome, type Verdict } from './tools.ts';
 import { applyVars } from './vars.ts';
@@ -19,30 +20,37 @@ import { applyVars } from './vars.ts';
 const SNAPSHOT_HEADER = '\n--- Current page ---\n';
 const MAX_NUDGES = 2;
 const SKIPPED_OUTPUT = 'Not run: an earlier action in this batch failed.';
+/** A paused run holds a browser open, so it ends if nobody resumes it. */
+const PAUSE_LIMIT_MS = 15 * 60_000;
 
 /** Live progress for callers such as the web UI. Text is already redacted. */
 export type RunEvent =
   | { type: 'started'; runDir: string }
   | { type: 'message'; text: string }
-  | { type: 'step'; step: StepRecord };
+  | { type: 'step'; step: StepRecord }
+  | { type: 'paused'; afterStep: number }
+  | { type: 'resumed'; taskChanged: boolean };
 
 export async function runTask(
   config: Config,
   taskPath: string,
   signal: AbortSignal,
   onEvent: (event: RunEvent) => void = () => {},
+  pause?: PauseControl,
 ): Promise<RunResult> {
   // Public vars are filled in first, so the model sees their real values; secrets stay placeholders.
-  const task = applyVars(await readFile(taskPath, 'utf8'), config.vars);
+  let task = applyVars(await readFile(taskPath, 'utf8'), config.vars);
   const secrets = new Secrets(task);
   const taskName = path.basename(taskPath, path.extname(taskPath));
   const artifacts = await RunArtifacts.create(config.runsDir, taskName, (text) => secrets.redact(text));
   const llm = createLlmClient(config);
-  const runSignal = AbortSignal.any([signal, AbortSignal.timeout(config.runTimeoutMs)]);
+  const timeout = new RunTimeout(config.runTimeoutMs);
+  const runSignal = AbortSignal.any([signal, timeout.signal]);
   const say = (text: string) => console.log(secrets.redact(text));
 
   const startedAt = new Date();
   const steps: StepRecord[] = [];
+  const pauses: PauseRecord[] = [];
   const usage = { inputTokens: 0, outputTokens: 0 };
   let verdict: Verdict | undefined;
   let failure: string | undefined;
@@ -61,6 +69,30 @@ export async function runTask(
 
     while (!verdict) {
       runSignal.throwIfAborted();
+      if (pause?.requested) {
+        // Between turns, so no action is cut off. The task and its variables may be edited while paused.
+        timeout.hold();
+        const afterStep = steps.length;
+        const pausedAt = Date.now();
+        await artifacts.log({ type: 'paused', afterStep });
+        onEvent({ type: 'paused', afterStep });
+        say(`  ⏸ Paused after step ${afterStep}`);
+        const { vars } = await pause.wait(runSignal, PAUSE_LIMIT_MS);
+        timeout.start();
+        const updated = applyVars(await readFile(taskPath, 'utf8'), vars ?? config.vars);
+        const taskChanged = updated !== task;
+        if (taskChanged) {
+          secrets.addTask(updated);
+          task = updated;
+        }
+        pauses.push({ afterStep, pausedMs: Date.now() - pausedAt, taskChanged });
+        await artifacts.log({ type: 'resumed', taskChanged, task: taskChanged ? task : undefined });
+        onEvent({ type: 'resumed', taskChanged });
+        say(`  ▶ Resumed${taskChanged ? ' with the edited task' : ''}`);
+        // A person may have used the browser while it was paused, so the model gets the page as it is now.
+        const happened = browser.drainEvents().join('\n');
+        input.push({ role: 'user', content: secrets.redact(`${resumePrompt(taskChanged ? task : undefined)}${happened ? `\n${happened}` : ''}${await pageState(context)}`) });
+      }
       const request: ResponseCreateParamsNonStreaming = {
         model: config.model,
         instructions: SYSTEM_PROMPT,
@@ -127,6 +159,7 @@ export async function runTask(
     failure = runSignal.aborted ? abortReason(runSignal, config) : describeError(err);
     await artifacts.log({ type: 'error', message: failure });
   } finally {
+    timeout.clear();
     // A trace holds typed values in plain text and is large, so it is only kept to debug runs that did not pass.
     await browser.close(traceKept(config, verdict) ? artifacts.path('trace.zip') : undefined);
   }
@@ -142,6 +175,7 @@ export async function runTask(
     runDir: artifacts.dir,
     trace: traceKept(config, verdict) ? 'trace.zip' : undefined,
     remembered: Object.fromEntries([...context.memory].map(([name, value]) => [name, secrets.redact(value)])),
+    pauses: pauses.length ? pauses : undefined,
     steps,
   };
   await artifacts.write('result.json', JSON.stringify(result, null, 2));
@@ -204,19 +238,22 @@ async function pageState({ browser, memory }: ToolContext): Promise<string> {
   return SNAPSHOT_HEADER + saved + (await browser.snapshot());
 }
 
-/** Only the latest page snapshot is useful to the model; older ones just burn tokens. */
+/** Only the latest page snapshot is useful to the model; older ones just burn tokens. Snapshots sit in tool results, or in the message sent on resume. */
 function dropOldSnapshots(input: ResponseInputItem[]): void {
   let keptLatest = false;
-  for (let i = input.length - 1; i >= 0; i--) {
-    const item = input[i];
-    if (item.type !== 'function_call_output' || typeof item.output !== 'string') continue;
-    const at = item.output.indexOf(SNAPSHOT_HEADER);
-    if (at === -1) continue;
+  const trim = (text: string): string => {
+    const at = text.indexOf(SNAPSHOT_HEADER);
+    if (at === -1) return text;
     if (!keptLatest) {
       keptLatest = true;
-      continue;
+      return text;
     }
-    item.output = item.output.slice(0, at) + '\n[older page snapshot removed]';
+    return text.slice(0, at) + '\n[older page snapshot removed]';
+  };
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i];
+    if (item.type === 'function_call_output' && typeof item.output === 'string') item.output = trim(item.output);
+    else if ('role' in item && item.role === 'user' && typeof item.content === 'string') item.content = trim(item.content);
   }
 }
 

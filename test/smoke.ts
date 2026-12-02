@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { runTask } from '../src/agent.ts';
 import { loadConfig } from '../src/config.ts';
+import { PauseControl } from '../src/pause.ts';
 
 const USER = 'smoke-user';
 const PASSWORD = 'smoke-pass-123';
@@ -42,6 +43,7 @@ let trimmedSnapshotsSeen = false;
 let rememberedValueSeen = false;
 let appUrl = ''; // a public {{vars.NAME}} value, so the model sees it as is
 let varValueSeen = false;
+let resumeSeen = false;
 
 type InputItem = { type?: string; output?: string };
 
@@ -100,6 +102,7 @@ const server = createServer(async (req, res) => {
   for (const secret of [USER, PASSWORD, HAND_TYPED, HAND_EMAIL]) if (raw.toLowerCase().includes(secret.toLowerCase())) leaks.push(`model request contained "${secret}"`);
   if (raw.includes('[older page snapshot removed]')) trimmedSnapshotsSeen = true;
   if (raw.includes(`Go to ${appUrl}`)) varValueSeen = true;
+  if (raw.includes('The test was edited while it was paused') && raw.includes(`Go to ${appUrl}?edited`)) resumeSeen = true;
   // The request body is JSON, so the newline arrives escaped.
   if (raw.includes(JSON.stringify('Remembered values:\n- Page heading: Sign in').slice(1, -1))) rememberedValueSeen = true;
   try {
@@ -148,7 +151,25 @@ try {
   assert.deepEqual(result.remembered, { 'Page heading': 'Sign in' });
   assert.match(readFileSync(path.join(result.runDir, 'report.md'), 'utf8'), /\| Page heading \| Sign in \|/, 'remembered values are in the report');
   assert.match(result.steps.find((s) => s.tool === 'click')?.locator ?? '', /getByRole/, 'durable locator recorded');
-  console.log(`\nSmoke test passed. Evidence: ${result.runDir}`);
+
+  // Paused after the first step, then resumed with a variable changed: the run goes on with the edited task.
+  const pause = new PauseControl();
+  const paused = await runTask(
+    config,
+    'test/smoke-login.md',
+    new AbortController().signal,
+    (event) => {
+      if (event.type === 'step' && event.step.step === 1) pause.request();
+      if (event.type === 'paused') setTimeout(() => pause.resume({ vars: { SMOKE_APP_URL: `${appUrl}?edited` } }), 50);
+    },
+    pause,
+  );
+  assert.equal(paused.status, 'passed', paused.summary);
+  assert.deepEqual(paused.pauses?.map(({ afterStep, taskChanged }) => ({ afterStep, taskChanged })), [{ afterStep: 1, taskChanged: true }]);
+  assert.ok(resumeSeen, 'the model gets the edited task on resume');
+  assert.match(readFileSync(path.join(paused.runDir, 'report.md'), 'utf8'), /\| Paused \| 1 time, .*task edited after step 1 \|/);
+  assert.deepEqual(leaks, [], 'secrets never leave the tool layer');
+  console.log(`\nSmoke test passed. Evidence: ${result.runDir} and ${paused.runDir}`);
 } finally {
   server.closeAllConnections();
   server.close();

@@ -52,7 +52,9 @@
         <svg viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>
       </button>
       <button id="run" class="primary" disabled>Run</button>
-      <button id="stop" class="danger" hidden>Stop</button>
+      <button id="pause" class="icon" hidden title="Pause after the current action. While paused you can edit the task or variables, then resume." aria-label="Pause"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
+      <button id="resume" class="primary" hidden title="Continue the run, with the task and variables as they are now">Resume</button>
+      <button id="stop" class="icon stop" hidden title="Stop the run" aria-label="Stop"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg></button>
     </div>
     <div id="editor-wrap">
       <div id="editor" class="blank" role="textbox" aria-multiline="true" aria-label="Task" spellcheck="false" contenteditable="false" data-placeholder="Select a task on the left, or create a new one."></div>

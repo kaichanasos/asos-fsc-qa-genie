@@ -11,7 +11,13 @@ export class Secrets {
   private readonly known = new Map<string, string>(); // value -> placeholder
 
   constructor(task: string) {
-    this.allowed = new Set(placeholderNames(task));
+    this.allowed = new Set();
+    this.addTask(task);
+  }
+
+  /** Allows the placeholders of a task, e.g. one edited while its run was paused. Values seen before stay redacted. */
+  addTask(task: string): void {
+    for (const name of placeholderNames(task)) this.allowed.add(name);
     this.resolve(task); // fail fast on missing variables, and register their values for redaction
   }
 

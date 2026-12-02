@@ -22,6 +22,8 @@ const el = {
   delete: $('#delete'),
   run: $('#run'),
   stop: $('#stop'),
+  pause: $('#pause'),
+  resume: $('#resume'),
   editor: $('#editor'),
   editorWrap: $('#editor-wrap'),
   insertVar: $('#insert-var'),
@@ -50,6 +52,7 @@ const LABELS = { running: 'Running', passed: 'Passed', failed: 'Failed', error: 
 const ICONS = {
   remove: 'M18 6 6 18M6 6l12 12',
   chevron: 'm4 8 8 8 8-8', // spans the viewBox like the other icons, so the gap to its neighbour looks the same
+  pause: 'M7 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z', // the Pause button's bars
 };
 
 const state = {
@@ -150,6 +153,24 @@ async function stop() {
   await api('POST', '/api/runs/stop', { task });
 }
 
+/** The run pauses once the current action (or model turn) is done; the browser stays open. */
+async function pause() {
+  const task = state.selected;
+  state.lives.get(task).pausing = true;
+  render();
+  await api('POST', '/api/runs/pause', { task }).catch((err) => {
+    state.lives.get(task).pausing = false;
+    render();
+    throw err;
+  });
+}
+
+/** Saves any edits first, so the run continues with the task as shown. */
+async function resume() {
+  await save();
+  await api('POST', '/api/runs/resume', { task: state.selected });
+}
+
 async function deleteTask() {
   const name = state.selected;
   const message = `Delete ${name.replace(/\.md$/, '')}?\n\nIt is moved to the .deleted folder inside the tasks folder, so it can be recovered from there. Its past runs are kept.`;
@@ -184,7 +205,7 @@ function renderTasks() {
         'li',
         { class: name === state.selected ? 'active' : '', draggable: String(!renaming), 'data-name': name, onclick: guarded(() => selectTask(name)) },
         renaming ? el.taskName : h('span', { class: 'name' }, name.replace(/\.md$/, '')),
-        isRunning(name) ? spinner() : status && h('span', { class: `dot ${status}`, title: LABELS[status] }),
+        isRunning(name) ? liveIcon(state.lives.get(name)) : status && h('span', { class: `dot ${status}`, title: LABELS[status] }),
       );
     }),
   );
@@ -354,7 +375,12 @@ function renderEditor() {
   el.run.disabled = !state.selected;
   el.stop.hidden = !runningHere;
   el.stop.disabled = Boolean(live?.stopping);
-  el.stop.textContent = live?.stopping ? 'Stopping…' : 'Stop';
+  el.stop.title = live?.stopping ? 'Stopping…' : 'Stop the run';
+  el.pause.hidden = !runningHere || Boolean(live?.paused);
+  el.pause.disabled = Boolean(live?.pausing || live?.stopping);
+  el.pause.title = live?.pausing ? 'Pausing after the current action…' : 'Pause after the current action. While paused you can edit the task or variables, then resume.';
+  el.resume.hidden = !runningHere || !live?.paused;
+  el.resume.disabled = Boolean(live?.stopping);
 }
 
 function renderHistory() {
@@ -378,7 +404,7 @@ function renderHistory() {
       return h(
         'li',
         { class: (isLive ? state.view === live : state.view?.id === run.id) ? 'active' : '', onclick: deleting ? undefined : guarded(open), title: run.summary },
-        running ? spinner() : h('span', { class: `dot ${run.status}`, title: LABELS[run.status] }),
+        running ? liveIcon(run) : h('span', { class: `dot ${run.status}`, title: LABELS[run.status] }),
         h('span', { class: 'name' }, formatDate(run.startedAt)),
         h('span', { class: 'meta' }, `${formatDuration(run.durationMs ?? Date.now() - Date.parse(run.startedAt))} · ${steps} steps`),
         deleting && !running && h('button', { class: 'icon remove', title: 'Delete this run', onclick: guarded((event) => deleteRun(event, run)) }, icon(ICONS.remove)),
@@ -420,8 +446,19 @@ async function openRun(id) {
     summary: result.summary,
     startedAt: result.startedAt,
     durationMs: result.durationMs,
-    items: result.steps.map((step) => ({ type: 'step', step })),
+    items: runItems(result),
   });
+}
+
+/** A past run's steps, with its pauses where they happened. */
+function runItems(result) {
+  const pauses = result.pauses ?? [];
+  const at = (afterStep) =>
+    pauses.filter((p) => p.afterStep === afterStep).flatMap((p) => [
+      { type: 'paused', afterStep },
+      { type: 'resumed', taskChanged: p.taskChanged, pausedMs: p.pausedMs },
+    ]);
+  return [...at(0), ...result.steps.flatMap((step) => [{ type: 'step', step }, ...at(step.step)])];
 }
 
 function showRun(run) {
@@ -435,7 +472,7 @@ function showRun(run) {
 function runHeader(run) {
   const steps = run.items.filter((item) => item.type === 'step').length;
   const duration = run.durationMs ?? Date.now() - Date.parse(run.startedAt);
-  const status = run.stopping && run.status === 'running' ? 'Stopping…' : LABELS[run.status];
+  const status = run.stopping && run.status === 'running' ? 'Stopping…' : run.paused ? 'Paused' : run.pausing ? 'Pausing…' : LABELS[run.status];
   const collapsed = isRunHeaderCollapsed();
   const details = [
     run.summary && h('p', { class: 'summary' }, run.summary),
@@ -455,7 +492,7 @@ function runHeader(run) {
     h(
       'div',
       { class: 'run-title' },
-      h('span', { class: `badge ${run.status}` }, status),
+      h('span', { class: `badge ${run.paused ? 'paused' : run.status}` }, status),
       details.length > 0 &&
         h(
           'button',
@@ -491,6 +528,15 @@ function rememberedView(run) {
 
 function itemView(run, item) {
   if (item.type === 'message') return h('li', { class: 'message' }, h('span', { class: 'num' }, '💬'), h('p', {}, item.text));
+  if (item.type === 'paused') {
+    const live = run.status === 'running' && run.paused && run.items.at(-1) === item;
+    const hint = live ? ' The browser stays open. Edit the task or variables if needed, then Resume. It stops if not resumed within 15 minutes.' : '';
+    return h('li', { class: 'message pause' }, h('span', { class: 'num' }, '⏸'), h('p', {}, `Paused after step ${item.afterStep}.${hint}`));
+  }
+  if (item.type === 'resumed') {
+    const after = item.pausedMs === undefined ? '' : ` after ${formatDuration(item.pausedMs)}`;
+    return h('li', { class: 'message pause' }, h('span', { class: 'num' }, '▶'), h('p', {}, `Resumed${after}${item.taskChanged ? ', with the edited task' : ''}.`));
+  }
   const { step } = item;
   const kind = step.error ? 'error' : step.tool === 'finish' ? `verdict ${run.status}` : '';
   const reason = step.tool === 'finish' && step.args?.status !== 'passed' && step.args?.summary;
@@ -556,8 +602,17 @@ function onEvent(event) {
     case 'step':
       run.items.push(event);
       return render(event, run);
+    case 'paused':
+      Object.assign(run, { paused: true, pausing: false });
+      run.items.push(event);
+      return render(event, run);
+    case 'resumed':
+      run.paused = false;
+      run.items.push(event);
+      // Redrawn in full, so the paused line loses its "edit, then Resume" hint.
+      return run === state.view ? showRun(run) : render(null, run);
     case 'finished':
-      Object.assign(run, { status: event.status, summary: event.summary, durationMs: event.durationMs });
+      Object.assign(run, { status: event.status, summary: event.summary, durationMs: event.durationMs, paused: false, pausing: false });
       render(null, run);
       return void refresh().catch((err) => toast(err.message));
   }
@@ -674,6 +729,11 @@ function h(tag, props, ...children) {
 /** A spinning ring. Its spin is offset by the clock, so the once-a-second redraw doesn't restart it. */
 function spinner() {
   return h('span', { class: 'spinner', title: LABELS.running, style: `animation-delay: -${Math.round(performance.now() % 800)}ms` });
+}
+
+/** A spinner while a run is going, a pause sign while it is paused. */
+function liveIcon(run) {
+  return run?.paused ? h('span', { class: 'paused-icon', title: 'Paused' }, icon(ICONS.pause)) : spinner();
 }
 
 /** Creates a line icon from SVG path data; styled by `button.icon svg`. */
@@ -994,6 +1054,8 @@ el.save.addEventListener('click', guarded(save));
 el.delete.addEventListener('click', guarded(deleteTask));
 el.run.addEventListener('click', guarded(run));
 el.stop.addEventListener('click', guarded(stop));
+el.pause.addEventListener('click', guarded(pause));
+el.resume.addEventListener('click', guarded(resume));
 $('#new-task').addEventListener('click', guarded(newTask));
 el.newVar.addEventListener('click', newVar);
 el.deleteVars.addEventListener('click', () => setDeletingVars(true));

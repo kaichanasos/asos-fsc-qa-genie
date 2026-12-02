@@ -49,6 +49,8 @@ Lists the tasks in `tasks/`, lets you edit and save them, run them, and watch ea
 
 The browser opens in a window on the machine running the server, so a person can sign in when a task says "let the user sign in". Fields filled from `.env` show as dots. `HEADLESS=true` in `.env` runs without a window.
 
+**Pause** stops a run once the current action (or model turn) is done, keeping the browser open on the same page. While it is paused you can edit and save the task, change variables or secrets, or use the browser window yourself. **Resume** saves the task and continues: the model is told the run was paused, given the edited task if it changed, and sent the page as it is now, and it carries on from where it was. Resume refuses (and the run stays paused) if the edited task uses a variable or secret that is not set. Time paused does not count towards `RUN_TIMEOUT_MINUTES`, but a run paused for 15 minutes is stopped, since it holds a browser open, and a paused run still counts towards `MAX_PARALLEL_RUNS`. The report lists each pause and whether the task was edited during it. Pausing is only in the web UI.
+
 Settings (the cog button at the top left) set the API key and the values tasks use as `{{env.NAME}}`. The model endpoint and deployment are only shown there while missing; otherwise change them in `.env`. Saving checks the model answers first, then writes them to `.env`. Keys and values are never sent back to the page. The dialog opens by itself when no endpoint, model or key is set. Clicking the QA Genie title opens a short description of what the app does.
 
 Without `--port`, the UI takes the first free port from 4300. If QA Genie is already running from the same folder, it reuses that one. `--open` opens it in the browser.
