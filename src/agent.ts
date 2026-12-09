@@ -282,7 +282,9 @@ function describeError(err: unknown): string {
   return [
     head.trim(),
     ...blockers.map((line) => `- ${line}`),
-    covered ? 'Another element covers the target, probably an open menu, popup or overlay (it may not be in the snapshot). Close it first, e.g. hover with no ref to move the mouse away, press Escape or click its close button, then retry.' : '',
+    covered
+      ? 'Another element covers the target, probably an open menu, popup or loading overlay (it may not be in the snapshot). Close it first (e.g. hover with no ref to move the mouse away, press Escape or click its close button) and retry. If nothing visible covers the target or dismissing does not clear it, wait a few seconds with wait_for in case the page is still settling, then retry once before failing.'
+      : '',
   ].filter(Boolean).join('\n').slice(0, 1500);
 }
 
