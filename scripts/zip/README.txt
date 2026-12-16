@@ -16,6 +16,7 @@ Keep the black QA Genie window open while you use it. Closing it stops QA Genie.
 Google Chrome must be installed.
 
 Your settings, tasks and results are kept in the "data" folder inside this folder.
+Files that tests upload to websites go in the "uploads" folder inside "data".
 To update QA Genie, unzip the new version, then copy your "data" folder into it
 if you want to keep your settings, tasks and results. Without it, the new version
 starts with its own tasks and asks for the API key again.

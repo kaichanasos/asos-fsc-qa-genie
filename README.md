@@ -65,7 +65,7 @@ npm run package            # on Windows; builds dist/QA-Genie.zip (about 60 MB)
 
 The zip holds the app, this machine's `node.exe`, production dependencies and `Start QA Genie.cmd`. People unzip it and double-click the launcher, which keeps their settings, tasks and results in a `data` folder next to it (so everything stays in the one `QA Genie` folder) and opens the UI. On first start, Settings asks for the API key.
 
-- Never includes the API key or secrets. The endpoint and model from your `.env` become the starter settings, and `tasks/` and `qa-genie.config.json` the starter tasks and variables, copied into `data` only when it has none yet. To keep their work when updating, people copy their `data` folder into the new version.
+- Never includes the API key or secrets. The endpoint and model from your `.env` become the starter settings, and `tasks/`, `uploads/` and `qa-genie.config.json` the starter tasks, upload files and variables, copied into `data` only when it has none yet. To keep their work when updating, people copy their `data` folder into the new version.
 - Uses the installed Google Chrome (`BROWSER_CHANNEL=chrome`), and has traces and request logs off.
 - Windows may warn about the launcher the first time ("More info", then "Run anyway"). Try a build on a colleague's laptop before sharing widely.
 
@@ -80,6 +80,7 @@ Plain Markdown: steps and expected results. See [tasks/login.md](tasks/login.md)
   { "vars": { "TEST_SITE": "https://test.example.com/", "SELLER_NAME": "Acme" } }
   ```
 - Put secrets in `.env` and reference them as `{{env.NAME}}`. The model only ever sees the placeholder. The real value is filled in by the tool, removed from snapshots and logs, and the field is masked in screenshots. Only placeholders written in the task file can be used, and `.env` values take precedence over OS variables of the same name (such as `USERNAME` on Windows).
+- To upload files, put them in `uploads/` (or the folder set by `UPLOADS_DIR`) and name them in the task, e.g. "upload `invoice.pdf` as the attachment". The model's `upload_file` tool works on file inputs and on styled "Choose file" buttons or drop areas, in headless and visible browsers, without opening the operating system's file picker. It refuses files outside that folder, so the model cannot send other files on the machine to a website. If a test clicks a file control instead, the picker is closed straight away and the model is told to use `upload_file`.
 
 ## Offline smoke test
 
@@ -102,14 +103,17 @@ task.md -> agent loop (src/agent.ts) <-> Foundry model (chat completions + tools
         RunArtifacts (src/artifacts.ts) -> runs/<run>/
 ```
 
-- The model sees the page as an accessibility snapshot with element refs (`button "Login" [ref=e12]`) and acts with `navigate`, `click`, `type`, `hover`, `scroll`, `select_option`, `press_key`, `wait_for`, `remember`, and `finish`.
+- The model sees the page as an accessibility snapshot with element refs (`button "Login" [ref=e12]`) and acts with `navigate`, `click`, `type`, `hover`, `scroll`, `select_option`, `upload_file`, `press_key`, `wait_for`, `remember`, and `finish`.
 - Only the latest snapshot is kept in the conversation, so long tests do not blow up the context.
+- Buttons that share a name (e.g. picture buttons all labelled "Submit") are tagged with their image file and id, such as `[image "processreturn.gif", id "btnProcessReturn"]`, so the model can tell them apart.
 - Tool errors are returned to the model so it can recover; `finish` is the only way a test passes or fails.
 - Each step records a durable locator (e.g. `getByRole('button', { name: 'Login' })`) as groundwork for replaying passing runs without the LLM.
 
 ## Running elsewhere later
 
+- `AUTH_STATE=auth/state.json` keeps you logged in between runs. To create the file, run `npx playwright codegen --save-storage=auth/state.json <url>`, log in by hand (answer "Yes" to Microsoft's "Stay signed in?"), then close the window. Each run starts with those cookies, localStorage and IndexedDB, and saves them again when it ends, so sessions the site extends on use stay alive. When the site asks you to log in again (an expiry date, or a company policy such as signing in every few days), create the file again. Delete it to run logged out. The file holds live session cookies; `auth/` is git-ignored.
 - `BROWSER_WS_ENDPOINT` connects to a remote browser instead of launching one.
+- `WINDOWS_AUTH_SITES=*.asosapps.com` lets the browser answer Windows sign-in (NTLM/Kerberos) for those sites with the Windows account running QA Genie, as Edge and Chrome do on a work PC. Without it, those pages fail with `ERR_INVALID_AUTH_CREDENTIALS`. It only applies to a browser launched locally, not one reached through `BROWSER_WS_ENDPOINT`.
 - `HEADLESS=true` for CI; Entra ID auth picks up managed identity or a service principal.
 - All output goes through `RunArtifacts`, the one place to change to upload to blob storage.
 

@@ -3,5 +3,7 @@ runs/
 .env
 dist/
 tasks/
+uploads/
+auth/
 .claude/
 qa-genie.config.json

@@ -18,6 +18,10 @@ export interface Config {
   browserChannel?: string;
   /** Connect to a remote Playwright browser server instead of launching one locally. */
   browserWsEndpoint?: string;
+  /** Saved login (cookies, localStorage, IndexedDB): loaded when a run starts and saved again when it closes. */
+  authState?: string;
+  /** Sites the browser may sign in to with the Windows account (NTLM/Kerberos), e.g. "*.asosapps.com". */
+  windowsAuthSites?: string;
   maxSteps: number;
   runTimeoutMs: number;
   trace: boolean;
@@ -65,6 +69,11 @@ export function runsDir(): string {
   return process.env.RUNS_DIR || 'runs';
 }
 
+/** The only folder the upload_file tool takes files from, so the model cannot send other files on this machine to a website. */
+export function uploadsDir(): string {
+  return process.env.UPLOADS_DIR || 'uploads';
+}
+
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   const env = process.env;
   const config: Config = {
@@ -76,6 +85,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     headless: bool('HEADLESS', false),
     browserChannel: env.BROWSER_CHANNEL || undefined,
     browserWsEndpoint: env.BROWSER_WS_ENDPOINT || undefined,
+    authState: env.AUTH_STATE || undefined,
+    windowsAuthSites: env.WINDOWS_AUTH_SITES?.replace(/\s+/g, '') || undefined,
     maxSteps: int('MAX_STEPS', 100),
     runTimeoutMs: int('RUN_TIMEOUT_MINUTES', 15) * 60_000,
     trace: bool('TRACE', false),

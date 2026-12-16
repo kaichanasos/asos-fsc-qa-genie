@@ -1,6 +1,9 @@
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import type { FunctionTool } from 'openai/resources/responses/responses';
 import type { BrowserSession } from './browser.ts';
+import { uploadsDir } from './config.ts';
 import type { Secrets } from './secrets.ts';
 
 export interface ToolContext {
@@ -134,6 +137,18 @@ export const tools: Tool[] = [
   ),
 
   defineTool(
+    'upload_file',
+    'Attach files to a file upload control: pass the file input, or the button or drop area that opens the file picker. Use this instead of clicking such controls, as the file picker cannot be used. Files come from the uploads folder; pass their names relative to it, e.g. "invoice.pdf".',
+    z.object({ ...target, files: z.array(z.string().min(1)).min(1).describe('File names in the uploads folder') }),
+    async ({ ref, element, files }, { browser }) => {
+      const paths = files.map(uploadPath);
+      const { locator, description } = await browser.locate(ref);
+      await browser.upload(locator, paths);
+      return { message: `Uploaded ${files.map((f) => `"${f}"`).join(', ')} to ${element}`, locator: description };
+    },
+  ),
+
+  defineTool(
     'press_key',
     'Press a key or key combination on the focused element, e.g. "Enter", "Escape", "Tab", "Control+A".',
     z.object({ key: z.string() }),
@@ -186,6 +201,26 @@ export const tools: Tool[] = [
 ];
 
 export const toolSpecs = tools.map((tool) => tool.spec);
+
+const MAX_LISTED_UPLOADS = 50;
+
+/** Full path of a file in the uploads folder. Refuses anything outside it, so only files put there can reach a website. */
+function uploadPath(name: string): string {
+  const dir = path.resolve(uploadsDir());
+  const file = path.resolve(dir, name);
+  const relative = path.relative(dir, file);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`"${name}" is not in the uploads folder. Pass the name of a file in ${dir}.`);
+  }
+  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    const available = existsSync(dir)
+      ? readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)))
+      : [];
+    const list = available.length ? `Files there: ${available.slice(0, MAX_LISTED_UPLOADS).join(', ')}${available.length > MAX_LISTED_UPLOADS ? ', ...' : ''}` : 'The folder has no files.';
+    throw new Error(`No file "${name}" in the uploads folder (${dir}). ${list}`);
+  }
+  return file;
+}
 
 export function findTool(name: string): Tool | undefined {
   return tools.find((tool) => tool.name === name);

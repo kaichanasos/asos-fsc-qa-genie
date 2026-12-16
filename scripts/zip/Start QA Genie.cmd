@@ -10,6 +10,7 @@ if not exist "%DATA%" mkdir "%DATA%"
 if not exist "%DATA%\.env" copy "%APP%\starter\.env" "%DATA%\.env" >nul
 if not exist "%DATA%\qa-genie.config.json" if exist "%APP%\starter\qa-genie.config.json" copy "%APP%\starter\qa-genie.config.json" "%DATA%\" >nul
 if not exist "%DATA%\tasks" xcopy "%APP%\starter\tasks" "%DATA%\tasks\" /E /I /Q >nul
+if not exist "%DATA%\uploads" if exist "%APP%\starter\uploads" xcopy "%APP%\starter\uploads" "%DATA%\uploads\" /E /I /Q >nul
 
 cd /d "%DATA%"
 echo QA Genie is running. Keep this window open while you use it, and close it when you are done.

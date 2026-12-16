@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from 'playwright';
 import type { Config } from './config.ts';
 
@@ -10,6 +12,7 @@ const MAX_SNAPSHOT_CHARS = 60_000;
 /** Image URLs that shops use for "no picture" stand-ins, e.g. .../products/missing/missing-1-none.svg. */
 const PLACEHOLDER_IMAGE = String.raw`(^|[/_-])(missing|placeholder|no-?image|image-?not-?found)([/_.?-]|$)`;
 const MAX_TAGGED_IMAGES = 100;
+const MAX_TAGGED_BUTTONS = 50;
 /** Part of a box scrolled per "screen", so rows at the edge stay in view and none are skipped. */
 const SCROLL_STEP = 0.8;
 /** Fields whose contents the model never sees, even when a person typed them in by hand: passwords, emails and usernames. */
@@ -37,27 +40,37 @@ export class BrowserSession {
   private masks: Locator[] = [];
   /** Email addresses seen in hidden fields. Hidden everywhere for the rest of the run, as pages repeat them as text. */
   private emails = new Set<string>();
+  private uploading = false;
+  private readonly authState?: string;
 
-  private constructor(browser: Browser, context: BrowserContext, tracing: boolean) {
+  private constructor(browser: Browser, context: BrowserContext, tracing: boolean, authState?: string) {
     this.browser = browser;
     this.context = context;
     this.tracing = tracing;
+    this.authState = authState;
   }
 
   static async start(config: Config): Promise<BrowserSession> {
+    // Without an allowlist, the browser fails Windows sign-in challenges (ERR_INVALID_AUTH_CREDENTIALS) instead of answering them.
+    const args = config.windowsAuthSites ? [`--auth-server-allowlist=${config.windowsAuthSites}`] : [];
     const browser = config.browserWsEndpoint
       ? await chromium.connect(config.browserWsEndpoint)
-      : await chromium.launch({ headless: config.headless, channel: config.browserChannel, handleSIGINT: false }).catch((err: unknown) => {
+      : await chromium.launch({ headless: config.headless, channel: config.browserChannel, args, handleSIGINT: false }).catch((err: unknown) => {
           if (!config.browserChannel) throw err;
           const name = config.browserChannel === 'chrome' ? 'Google Chrome' : config.browserChannel === 'msedge' ? 'Microsoft Edge' : config.browserChannel;
           throw new Error(`${name} could not be started. Check it is installed. (${err instanceof Error ? err.message.split('\n')[0] : err})`);
         });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const storageState = config.authState && existsSync(config.authState) ? config.authState : undefined;
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, storageState }).catch(async (err: unknown) => {
+      await browser.close().catch(() => {});
+      if (!storageState) throw err;
+      throw new Error(`The saved login in ${storageState} could not be loaded. Delete the file and log in again. (${err instanceof Error ? err.message.split('\n')[0] : err})`);
+    });
     context.setDefaultTimeout(ACTION_TIMEOUT_MS);
     context.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
     if (config.trace) await context.tracing.start({ screenshots: true, snapshots: true });
 
-    const session = new BrowserSession(browser, context, config.trace);
+    const session = new BrowserSession(browser, context, config.trace, config.authState);
     browser.on('disconnected', () => (session.closed = true));
     context.on('page', (page) => session.track(page));
     session.track(await context.newPage());
@@ -78,6 +91,27 @@ export class BrowserSession {
       return { locator, description };
     } catch {
       throw new Error(`Element ref "${ref}" is not in the latest snapshot. Use a ref from the most recent snapshot.`);
+    }
+  }
+
+  /**
+   * Attaches files to a file input, or else clicks the element (a styled button, label or drop area)
+   * and gives the files to the file picker it opens.
+   */
+  async upload(locator: Locator, files: string[]): Promise<void> {
+    const isFileInput = await locator.evaluate((element) => element instanceof HTMLInputElement && element.type === 'file');
+    if (isFileInput) return locator.setInputFiles(files);
+    this.uploading = true;
+    try {
+      const [chooser] = await Promise.all([
+        this.page.waitForEvent('filechooser', { timeout: ACTION_TIMEOUT_MS }).catch(() => {
+          throw new Error('Clicking the element did not open a file picker. Pass the file input, or the button or area that opens the file picker.');
+        }),
+        locator.click(),
+      ]);
+      await chooser.setFiles(files);
+    } finally {
+      this.uploading = false;
     }
   }
 
@@ -132,6 +166,7 @@ export class BrowserSession {
     for (const value of typed) if (EMAIL.test(value)) this.emails.add(value);
     tree = hideFieldValues(tree, refs, typed);
     tree = await this.markPictures(tree);
+    tree = await this.markLookalikeButtons(tree);
     if (tree.length > MAX_SNAPSHOT_CHARS) tree = tree.slice(0, MAX_SNAPSHOT_CHARS) + '\n... [snapshot truncated]';
     const title = await this.page.title().catch(() => '');
     return hideEmails(`URL: ${this.page.url()}\nTitle: ${title}\nOpen tabs: ${this.pages.length}\n\`\`\`yaml\n${tree}\n\`\`\``, this.emails);
@@ -165,6 +200,29 @@ export class BrowserSession {
     return tree.replace(/(- img\b.*?\[ref=(\w+)\])/g, (text, _img: string, ref: string) => (state.get(ref) ? `${text} [${state.get(ref)}]` : text));
   }
 
+  /**
+   * Buttons that share a name, such as image buttons whose alt text is "Submit" while their words are drawn in the
+   * picture, cannot be told apart in the aria snapshot. Tags each with its image file name and id or name attribute.
+   */
+  private async markLookalikeButtons(tree: string): Promise<string> {
+    const buttons = [...tree.matchAll(/^\s*- button(?: ("(?:[^"\\]|\\.)*"))?.*?\[ref=(\w+)\]/gm)].map((match) => ({ name: match[1] ?? '', ref: match[2] }));
+    const counts = new Map<string, number>();
+    for (const { name } of buttons) counts.set(name, (counts.get(name) ?? 0) + 1);
+    const refs = buttons.filter(({ name }) => counts.get(name)! > 1).map(({ ref }) => ref).slice(0, MAX_TAGGED_BUTTONS);
+    const hints = await Promise.all(refs.map((ref) =>
+      this.page.getByRef(ref).evaluate((button) => {
+        const image = button instanceof HTMLInputElement && button.type === 'image' ? button : button.querySelector('img');
+        const file = (image?.getAttribute('src') ?? '').split(/[?#]/)[0].split('/').pop();
+        const parts = [file && !file.startsWith('data:') ? `image "${file}"` : ''];
+        const id = button.id || button.getAttribute('name');
+        if (id) parts.push(`id "${id}"`);
+        return parts.filter(Boolean).join(', ');
+      }, undefined, { timeout: 1000 }).catch(() => ''),
+    ));
+    const hint = new Map(refs.map((ref, i) => [ref, hints[i]]));
+    return tree.replace(/(- button\b.*?\[ref=(\w+)\])/g, (text, _button: string, ref: string) => (hint.get(ref) ? `${text} [${hint.get(ref)}]` : text));
+  }
+
   /** Things that happened on their own since the last call (dialogs, tabs opening/closing). */
   drainEvents(): string[] {
     const events = this.events;
@@ -175,9 +233,26 @@ export class BrowserSession {
   /** Stops the browser. Without a path, the trace is discarded. */
   async close(tracePath?: string): Promise<void> {
     if (this.tracing && !this.closed) await this.context.tracing.stop({ path: tracePath }).catch(() => {});
+    await this.saveAuthState();
     await this.leavePages();
     await this.context.close().catch(() => {});
     await this.browser.close().catch(() => {});
+  }
+
+  /**
+   * Saves the login for the next run, so sessions the site extends on use stay alive.
+   * Written to a temporary file first, so parallel runs never leave a half-written file behind.
+   */
+  private async saveAuthState(): Promise<void> {
+    if (!this.authState || this.closed) return;
+    const temp = `${this.authState}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      mkdirSync(path.dirname(this.authState), { recursive: true });
+      await this.context.storageState({ path: temp, indexedDB: true });
+      renameSync(temp, this.authState);
+    } catch {
+      rmSync(temp, { force: true });
+    }
   }
 
   /**
@@ -218,6 +293,10 @@ export class BrowserSession {
     page.on('dialog', (dialog) => {
       this.events.push(`A ${dialog.type()} dialog appeared with message "${dialog.message()}" and was accepted.`);
       dialog.accept().catch(() => {});
+    });
+    // Listening stops the operating system's file picker from opening, which nothing here could use or close.
+    page.on('filechooser', () => {
+      if (!this.uploading) this.events.push('A file picker opened and was closed without a file. To upload a file, use upload_file on the same element.');
     });
   }
 }

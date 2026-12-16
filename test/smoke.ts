@@ -4,13 +4,17 @@
  * Usage: npm run smoke [-- --headed]
  */
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runTask } from '../src/agent.ts';
+import { BrowserSession } from '../src/browser.ts';
 import { loadConfig } from '../src/config.ts';
 import { PauseControl } from '../src/pause.ts';
+import { Secrets } from '../src/secrets.ts';
+import { findTool } from '../src/tools.ts';
 
 const USER = 'smoke-user';
 const PASSWORD = 'smoke-pass-123';
@@ -87,6 +91,79 @@ async function readBody(req: IncomingMessage): Promise<string> {
   let body = '';
   for await (const chunk of req) body += chunk;
   return body;
+}
+
+/** upload_file on a plain file input and on a styled button that opens the picker, and refusing files outside the uploads folder. */
+async function checkUploads(): Promise<void> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'qa-genie-uploads-'));
+  writeFileSync(path.join(dir, 'note.txt'), 'hello');
+  process.env.UPLOADS_DIR = dir;
+  const browser = await BrowserSession.start(config);
+  const context = { browser, secrets: new Secrets(''), memory: new Map<string, string>() };
+  const upload = (ref: string, files: string[]) => findTool('upload_file')!.run({ ref, element: 'upload', files }, context);
+  try {
+    await browser.page.setContent(`<label>Attachment <input type=file id=a></label>
+      <button id=pick onclick="h.click()">Add photo</button><input type=file id=h hidden>`);
+    const page = await browser.snapshot();
+    await upload(refFor(page, 'button', 'Attachment'), ['note.txt']);
+    await upload(refFor(page, 'button', 'Add photo'), ['note.txt']);
+    const chosen = await browser.page.evaluate(() => ['a', 'h'].map((id) => (document.getElementById(id) as HTMLInputElement).files?.[0]?.name));
+    assert.deepEqual(chosen, ['note.txt', 'note.txt'], 'files reach both the file input and the picker behind a button');
+    assert.deepEqual(browser.drainEvents(), [], 'an upload does not report a stray file picker');
+    await findTool('click')!.run({ ref: refFor(page, 'button', 'Add photo'), element: 'Add photo' }, context);
+    assert.match(browser.drainEvents().join('\n'), /use upload_file/, 'a file picker opened by a click is reported, not left open');
+    await assert.rejects(upload(refFor(page, 'button', 'Attachment'), ['../smoke.ts']), /not in the uploads folder/);
+    await assert.rejects(upload(refFor(page, 'button', 'Attachment'), ['missing.txt']), /Files there: note\.txt/);
+  } finally {
+    await browser.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Buttons that share a name are told apart by their picture and id; a button with a unique name is left as it is. */
+async function checkLookalikeButtons(): Promise<void> {
+  const browser = await BrowserSession.start({ ...config, trace: false });
+  try {
+    await browser.page.setContent(`<input type=image alt=Submit src="/img/cancel.gif?v=2" id=btnCancel>
+      <input type=image alt=Submit src="processreturn.gif" name=btnProcess><button>Save</button>`);
+    const buttons = (await browser.snapshot()).split('\n').filter((line) => line.includes('- button'));
+    assert.match(buttons[0], /\[image "cancel\.gif", id "btnCancel"\]/);
+    assert.match(buttons[1], /\[image "processreturn\.gif", id "btnProcess"\]/);
+    assert.doesNotMatch(buttons[2], /id "/, 'a button with a unique name gets no hint');
+  } finally {
+    await browser.close();
+  }
+}
+
+/** A login saved by one run (cookie and localStorage) is there at the start of the next, and saved again when it closes. */
+async function checkAuthState(): Promise<void> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'qa-genie-auth-'));
+  const authState = path.join(dir, 'nested', 'state.json');
+  try {
+    const first = await BrowserSession.start({ ...config, trace: false, authState });
+    await first.page.goto(appUrl);
+    await first.page.evaluate(() => {
+      document.cookie = 'session=abc; max-age=3600';
+      localStorage.setItem('token', 'xyz');
+    });
+    await first.close();
+    assert.ok(existsSync(authState), 'the login is saved when a run closes');
+
+    const second = await BrowserSession.start({ ...config, trace: false, authState });
+    try {
+      await second.page.goto(appUrl);
+      const restored = await second.page.evaluate(() => [document.cookie, localStorage.getItem('token')]);
+      assert.deepEqual(restored, ['session=abc', 'xyz'], 'the next run starts logged in');
+    } finally {
+      await second.close();
+    }
+    assert.deepEqual(readdirSync(path.dirname(authState)), ['state.json'], 'no temporary files are left behind');
+
+    writeFileSync(authState, 'not json');
+    await assert.rejects(BrowserSession.start({ ...config, trace: false, authState }), /Delete the file and log in again/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 const server = createServer(async (req, res) => {
@@ -169,6 +246,9 @@ try {
   assert.ok(resumeSeen, 'the model gets the edited task on resume');
   assert.match(readFileSync(path.join(paused.runDir, 'report.md'), 'utf8'), /\| Paused \| 1 time, .*task edited after step 1 \|/);
   assert.deepEqual(leaks, [], 'secrets never leave the tool layer');
+  await checkUploads();
+  await checkAuthState();
+  await checkLookalikeButtons();
   console.log(`\nSmoke test passed. Evidence: ${result.runDir} and ${paused.runDir}`);
 } finally {
   server.closeAllConnections();
