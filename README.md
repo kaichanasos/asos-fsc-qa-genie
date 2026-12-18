@@ -18,7 +18,10 @@ Requires Node 22.18+ (TypeScript runs directly, no build step).
 ```sh
 npm start -- tasks/login.md
 npm start -- tasks/login.md --headless
+npm start -- tasks/create_depth.md --var SELLER_ID=PPU --var "SELLER_NAME=Princess Polly"
 ```
+
+`--var NAME=VALUE` (repeatable, or `--var=NAME=VALUE`) overrides or adds a `{{vars.NAME}}` value for that run only; `qa-genie.config.json` is not changed, so other apps can run tasks with their own data in parallel without touching the file. Each command is its own run with its own browser, so the same task can run several times at once with different `--var` values; each gets its own `runs/` folder (a `-2`, `-3` suffix when they start in the same second). Unknown options are rejected.
 
 Exit code: `0` passed, `1` failed, `2` did not finish (error, step limit, timeout, Ctrl+C).
 

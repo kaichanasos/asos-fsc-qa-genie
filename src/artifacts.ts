@@ -16,9 +16,20 @@ export class RunArtifacts {
 
   static async create(runsDir: string, taskName: string, redact: (text: string) => string): Promise<RunArtifacts> {
     const stamp = new Date().toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '-');
-    const dir = path.resolve(runsDir, `${stamp}_${slug(taskName)}`);
-    await mkdir(path.join(dir, 'screenshots'), { recursive: true });
-    return new RunArtifacts(dir, redact);
+    const base = path.resolve(runsDir, `${stamp}_${slug(taskName)}`);
+    await mkdir(runsDir, { recursive: true });
+    // Non-recursive mkdir fails if the folder exists, so runs of the same task started in the same second (e.g. in parallel) get their own folders.
+    for (let n = 1; ; n++) {
+      const dir = n === 1 ? base : `${base}-${n}`;
+      try {
+        await mkdir(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw err;
+      }
+      await mkdir(path.join(dir, 'screenshots'));
+      return new RunArtifacts(dir, redact);
+    }
   }
 
   path(...parts: string[]): string {
